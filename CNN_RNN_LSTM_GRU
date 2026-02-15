@@ -1,0 +1,1017 @@
+!unzip photosMixed.zip -d photosMix
+pip install timm torch torchvision
+
+import torch
+import torch.nn as nn
+import timm
+
+# --- 1. DeiT Backbone ---
+deit = timm.create_model("deit_small_patch16_224", pretrained=True)
+deit.reset_classifier(0)   # remove classifier
+
+for param in deit.parameters():
+    param.requires_grad = False  # freeze
+
+# --- 2. Combined Model ---
+class MultiModalRegressor(nn.Module):
+    def __init__(self, img_backbone, img_dim=384, tab_dim=5, out_dim=1):
+        super().__init__()
+        self.img_backbone = img_backbone
+        self.fc = nn.Sequential(
+            nn.Linear(img_dim + tab_dim, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, out_dim)
+        )
+
+    def forward(self, img, tab):
+        img_feats = self.img_backbone(img)        # [batch, img_dim]
+        combined = torch.cat([img_feats, tab], dim=1)  # concat with tabular features
+        out = self.fc(combined)
+        return out
+
+
+from torch.utils.data import Dataset
+from torchvision import transforms
+from PIL import Image
+import pandas as pd
+import os
+
+transform = transforms.Compose([
+    transforms.Resize((224,224)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225))
+])
+
+class MultiModalDataset(Dataset):
+    def __init__(self, dataframe, img_dir, transform=None):
+        self.df = dataframe
+        self.img_dir = img_dir
+        self.transform = transform
+
+        # columns you want as tabular features
+        self.tab_cols = [
+            "Area_Pixels_Brut",
+            "Area_Micro Meter Square Brut",
+            "Area in Pixels Net",
+            "Area in Micro Meter Square Net",
+            "ExperimentSeries",
+            "Day"
+        ]
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        # image
+        img_path = os.path.join(self.img_dir, row["Image_Name"])
+        image = Image.open(img_path).convert("RGB")
+        if self.transform:
+            image = self.transform(image)
+
+        # tabular features
+        tabular = torch.tensor(row[self.tab_cols].values, dtype=torch.float32)
+
+        # target
+        target = torch.tensor(row["Migration Capacity"], dtype=torch.float32)
+
+        return image, tabular, target
+
+import pandas as pd
+
+df = pd.read_csv("data.csv", delimiter=";")  # adjust delimiter if needed
+print(df.head())
+print(df.columns.tolist())  # check column names
+img_dir = "photosMix/photosMixed"   # folder where images are stored
+dataset = MultiModalDataset(df, img_dir, transform=transform)
+from torch.utils.data import DataLoader
+
+img_dir = "photosMix/photosMixed"   # root folder of extracted images
+dataset = MultiModalDataset(df, img_dir, transform=transform)
+
+loader = DataLoader(dataset, batch_size=16, shuffle=True)
+
+# Test
+images, tabs, targets = next(iter(loader))
+print("Image batch:", images.shape)    # [B, 3, 224, 224]
+print("Tabular batch:", tabs.shape)    # [B, num_features]
+print("Targets:", targets.shape)       # [B]
+
+import os
+from pathlib import Path
+import pandas as pd
+import numpy as np
+from PIL import Image
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader, random_split
+from torchvision import transforms
+import timm
+
+# -----------------------------
+# CONFIG
+# -----------------------------
+CSV_PATH = "data.csv"
+IMG_ROOT = "photosMix/photosMixed"   # <== your fixed folder
+BATCH_SIZE = 8
+EPOCHS = 5
+LR = 1e-4
+VAL_FRACTION = 0.2
+WORKERS = 0
+
+TAB_COLS = [
+    "Area_Pixels_Brut",
+    "Area_Micro Meter Square Brut",
+    "Area in Pixels Net",
+    "Area in Micro Meter Square Net",
+    "ExperimentSeries",
+    "Day",
+]
+TARGET_COL = "Migration Capacity"
+
+IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+# -----------------------------
+# UTILITIES
+# -----------------------------
+def clean_numeric_series(s: pd.Series) -> pd.Series:
+    """Remove spaces/commas and coerce to float."""
+    s = s.astype(str).str.replace(" ", "", regex=False).str.replace(",", "", regex=False)
+    return pd.to_numeric(s, errors="coerce")
+
+def build_image_map(img_root: str):
+    image_map = {}
+    for root, _, files in os.walk(img_root):
+        for f in files:
+            if Path(f).suffix.lower() in IMG_EXTS:
+                image_map[f] = os.path.join(root, f)
+    return image_map
+
+# -----------------------------
+# LOAD & CLEAN DATA
+# -----------------------------
+df = pd.read_csv(CSV_PATH, delimiter=";")
+df.columns = df.columns.str.strip()
+print("[INFO] Columns:", df.columns.tolist())
+
+# Convert numeric cols
+for c in TAB_COLS + [TARGET_COL]:
+    df[c] = clean_numeric_series(df[c])
+
+# Map images
+image_map = build_image_map(IMG_ROOT)
+print(f"[INFO] Found {len(image_map)} images in {IMG_ROOT}")
+
+df["resolved_path"] = df["Image_Name"].map(image_map)
+df = df.dropna(subset=TAB_COLS + [TARGET_COL] + ["resolved_path"]).reset_index(drop=True)
+print("[INFO] Rows kept after cleaning:", len(df))
+
+# -----------------------------
+# SCALE TABULAR FEATURES
+# -----------------------------
+from sklearn.preprocessing import StandardScaler
+scaler = StandardScaler()
+df[TAB_COLS] = scaler.fit_transform(df[TAB_COLS])
+
+# -----------------------------
+# DATASET
+# -----------------------------
+class MultiModalDataset(Dataset):
+    def __init__(self, frame, tab_cols, target_col, transform=None):
+        self.df = frame.reset_index(drop=True)
+        self.tab_cols = tab_cols
+        self.target_col = target_col
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        img = Image.open(row["resolved_path"]).convert("RGB")
+        if self.transform:
+            img = self.transform(img)
+        tab = torch.tensor(row[self.tab_cols].values.astype(np.float32))
+        target = torch.tensor(float(row[self.target_col]), dtype=torch.float32)
+        return img, tab, target
+
+transform = transforms.Compose([
+    transforms.Resize((224,224)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225)),
+])
+
+val_len = max(1, int(len(df) * VAL_FRACTION))
+train_len = len(df) - val_len
+train_df, val_df = random_split(df, [train_len, val_len], generator=torch.Generator().manual_seed(42))
+
+train_ds = MultiModalDataset(df.iloc[train_df.indices], TAB_COLS, TARGET_COL, transform)
+val_ds   = MultiModalDataset(df.iloc[val_df.indices], TAB_COLS, TARGET_COL, transform)
+
+train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=WORKERS)
+val_loader   = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False, num_workers=WORKERS)
+
+print(f"[INFO] Train size: {len(train_ds)} | Val size: {len(val_ds)}")
+
+# -----------------------------
+# MODEL
+# -----------------------------
+class MultiModalRegressor(nn.Module):
+    def __init__(self, img_model, img_dim=384, tab_dim=len(TAB_COLS), out_dim=1):
+        super().__init__()
+        self.img_backbone = img_model
+        self.fc = nn.Sequential(
+            nn.Linear(img_dim + tab_dim, 128),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(128, out_dim)
+        )
+
+    def forward(self, img, tab):
+        img_feats = self.img_backbone(img)        # [B, img_dim]
+        x = torch.cat([img_feats, tab], dim=1)
+        return self.fc(x).squeeze(-1)
+
+# Load DeiT backbone
+deit = timm.create_model("deit_small_patch16_224", pretrained=True)
+deit.reset_classifier(0)
+for p in deit.parameters():
+    p.requires_grad = False  # freeze
+
+model = MultiModalRegressor(deit, img_dim=384, tab_dim=len(TAB_COLS), out_dim=1)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model.to(device)
+
+criterion = nn.MSELoss()
+optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+
+# -----------------------------
+# TRAINING LOOP
+# -----------------------------
+def evaluate(loader):
+    model.eval()
+    total, n = 0.0, 0
+    with torch.no_grad():
+        for imgs, tabs, ys in loader:
+            imgs, tabs, ys = imgs.to(device), tabs.to(device), ys.to(device)
+            preds = model(imgs, tabs)
+            loss = criterion(preds, ys)
+            total += loss.item() * len(ys)
+            n += len(ys)
+    return total / max(1, n)
+
+for epoch in range(1, EPOCHS+1):
+    model.train()
+    running, seen = 0.0, 0
+    for imgs, tabs, ys in train_loader:
+        imgs, tabs, ys = imgs.to(device), tabs.to(device), ys.to(device)
+        optimizer.zero_grad()
+        preds = model(imgs, tabs)
+        loss = criterion(preds, ys)
+        loss.backward()
+        optimizer.step()
+        running += loss.item() * len(ys)
+        seen += len(ys)
+    train_loss = running / max(1, seen)
+    val_loss = evaluate(val_loader)
+    print(f"Epoch {epoch}/{EPOCHS} | Train Loss={train_loss:.6f} | Val Loss={val_loss:.6f}")
+
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# Make a smaller frame with only needed days
+df_days = df[df["Day"].isin([3, 5, 7])].copy()
+
+# Group by experiment (using technique + series as ID)
+group_cols = ["Culture_Technique", "ExperimentSeries"]
+
+# Pivot so each row = experiment, columns = days
+pivot = df_days.pivot_table(
+    index=group_cols,
+    columns="Day",
+    values="Migration Capacity",
+    aggfunc="first"   # in case of duplicates
+)
+
+# Rename for clarity
+pivot = pivot.rename(columns={3: "day3", 5: "day5", 7: "day7"})
+
+# Handle missing values: if one of day3/day5 is missing, take the available one
+# If both present, keep them; if one missing, replace with the other
+pivot["input_avg"] = pivot[["day3", "day5"]].mean(axis=1)
+
+# Keep only rows with a valid Day 7
+pivot = pivot.dropna(subset=["day7"]).reset_index()
+
+print("[INFO] Rows prepared for prediction:", len(pivot))
+print(pivot.head())
+
+# --- Log transform ---
+y_true_log = np.log1p(y_true)   # log(1 + y)
+y_pred_log = np.log1p(y_pred)
+
+# --- Accuracy metrics on log scale ---
+r2 = r2_score(y_true_log, y_pred_log)
+mse = mean_squared_error(y_true_log, y_pred_log)
+rmse = np.sqrt(mse)
+mae = mean_absolute_error(y_true_log, y_pred_log)
+
+print("Log-transformed metrics:")
+print(f"R² Score     : {r2:.4f}")
+print(f"MSE          : {mse:.4f}")
+print(f"RMSE         : {rmse:.4f}")
+print(f"MAE          : {mae:.4f}")
+
+# --- Plot normalized values ---
+plt.figure(figsize=(12,6))
+plt.plot(results.index, y_true_log, marker="o", color="blue", label="True Day 7 (log)")
+plt.plot(results.index, y_pred_log, marker="x", color="red", label="Predicted Day 7 (log)")
+
+plt.xlabel("Sample Index")
+plt.ylabel("Log(Migration Capacity)")
+plt.title("True vs Predicted (Log Scale)")
+plt.legend()
+plt.grid(True, linestyle="--", alpha=0.6)
+plt.show()
+
+
+# Ensure Day is integer
+df["Day"] = pd.to_numeric(df["Day"], errors="coerce").astype("Int64")
+
+# Pivot with flat column names
+pivot = df[df["Day"].isin([3,5,7])].pivot_table(
+    index=["Culture_Technique","ExperimentSeries"],
+    columns="Day",
+    values=["Image_Name","Migration Capacity",
+            "Area_Pixels_Brut","Area_Micro Meter Square Brut",
+            "Area in Pixels Net","Area in Micro Meter Square Net"],
+    aggfunc="first"
+)
+
+# Flatten MultiIndex columns
+pivot.columns = [f"{col[0]}_{col[1]}" for col in pivot.columns]
+print("Pivot columns:", pivot.columns.tolist())
+
+# Keep only experiments with Day 7 Migration Capacity
+pivot = pivot.dropna(subset=["Migration Capacity_7"]).reset_index()
+
+# Drop rows with missing Day 5
+pivot = pivot.dropna(subset=["day5"]).reset_index(drop=True)
+
+X = pivot[["day3"]].values
+y = pivot["day5"].values
+
+model = LinearRegression()
+model.fit(X, y)
+
+# Predict Day 5 to check fit
+y_pred_day5 = model.predict(X)
+
+# Estimate Day 7 by extrapolation
+growth_rate = (pivot["day5"] - pivot["day3"]) / 2  # per day growth
+pivot["pred_day7"] = pivot["day5"] + growth_rate * 2
+
+print(pivot[["Culture_Technique","ExperimentSeries","day3","day5","pred_day7"]])
+
+
+# -----------------------------
+# Train a simple regression model: input = average of day3/day5 → output = day7
+# -----------------------------
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score, mean_squared_error
+
+X = pivot[["input_avg"]].values
+y = pivot["day7"].values
+
+model_day7 = LinearRegression()
+model_day7.fit(X, y)
+y_pred = model_day7.predict(X)
+
+# -----------------------------
+# Compare predictions vs. true values
+# -----------------------------
+results = pd.DataFrame({
+    "true_day7": y,
+    "pred_day7": y_pred,
+    "input_avg": X.flatten()
+})
+print(results.head())
+
+print("R²:", r2_score(y, y_pred))
+print("MSE:", mean_squared_error(y, y_pred))
+
+# -----------------------------
+# Plot
+# -----------------------------
+plt.figure(figsize=(6,6))
+plt.scatter(y, y_pred, alpha=0.7)
+plt.plot([min(y), max(y)], [min(y), max(y)], "r--")
+plt.xlabel("True Day 7")
+plt.ylabel("Predicted Day 7")
+plt.title("Prediction vs Real (Day 7)")
+plt.show()
+
+# --- Log transform ---
+y_true_log = np.log1p(y_true)   # log(1 + y)
+y_pred_log = np.log1p(y_pred)
+
+# --- Accuracy metrics on log scale ---
+r2 = r2_score(y_true_log, y_pred_log)
+mse = mean_squared_error(y_true_log, y_pred_log)
+rmse = np.sqrt(mse)
+mae = mean_absolute_error(y_true_log, y_pred_log)
+
+print("Log-transformed metrics:")
+print(f"R² Score     : {r2:.4f}")
+print(f"MSE          : {mse:.4f}")
+print(f"RMSE         : {rmse:.4f}")
+print(f"MAE          : {mae:.4f}")
+
+# --- Plot normalized values ---
+plt.figure(figsize=(12,6))
+plt.plot(results.index, y_true_log, marker="o", color="blue", label="True Day 7 (log)")
+plt.plot(results.index, y_pred_log, marker="x", color="red", label="Predicted Day 7 (log)")
+
+plt.xlabel("Sample Index")
+plt.ylabel("Log(Migration Capacity)")
+plt.title("True vs Predicted (Log Scale)")
+plt.legend()
+plt.grid(True, linestyle="--", alpha=0.6)
+plt.show()
+
+# =========================
+# 0) Imports & Setup
+# =========================
+import os
+import random
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+import timm
+
+SEED = 42
+random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Device:", device)
+
+# =========================
+# 1) Load & Clean CSV
+# =========================
+csv_path   = "data.csv"  # <-- change if needed
+img_dir    = "photosMix/photosMixed"  # <-- change to your images folder
+target_col = "Migration Capacity"
+
+# Columns to use as tabular features (edit to your CSV)
+tab_cols = [
+    "Area_Pixels_Brut",
+    "Area_Micro Meter Square Brut",
+    "Area in Pixels Net",
+    "Area in Micro Meter Square Net",
+    "ExperimentSeries",
+    "Day",
+]
+
+# Read CSV
+df = pd.read_csv(csv_path, delimiter=";")
+
+# Replace decimal commas with dots across all string cells
+df = df.applymap(lambda x: str(x).replace(",", ".") if isinstance(x, str) else x)
+
+# Coerce numerics (target + features) and drop bad rows
+df[target_col] = pd.to_numeric(df[target_col], errors="coerce")
+for c in tab_cols:
+    df[c] = pd.to_numeric(df[c], errors="coerce")
+
+# Keep rows with valid target & features
+df = df.dropna(subset=[target_col] + tab_cols)
+
+# Basic check
+print("Cleaned shape:", df.shape)
+print("Sample columns:", df.columns.tolist()[:12])
+
+# =========================
+# 2) Train/Val Split (no leakage)
+# =========================
+train_df, val_df = train_test_split(df, test_size=0.2, random_state=SEED, shuffle=True)
+
+# Scale tabular features (fit on train ONLY)
+scaler = StandardScaler()
+train_df[tab_cols] = scaler.fit_transform(train_df[tab_cols])
+val_df[tab_cols]   = scaler.transform(val_df[tab_cols])
+
+# (Optional) z-score target for stability (fit on train only)
+y_mean = train_df[target_col].mean()
+y_std  = train_df[target_col].std() if train_df[target_col].std() > 0 else 1.0
+train_df[target_col] = (train_df[target_col] - y_mean) / y_std
+val_df[target_col]   = (val_df[target_col] - y_mean) / y_std
+
+# =========================
+# 3) Transforms
+# =========================
+train_tfms = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225)),
+])
+val_tfms = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225)),
+])
+
+# =========================
+# 4) Dataset
+# =========================
+class MultiModalDataset(Dataset):
+    def __init__(self, dataframe, img_dir, tab_cols, target_col, transform=None):
+        self.df = dataframe.reset_index(drop=True)
+        self.img_dir = img_dir
+        self.tab_cols = tab_cols
+        self.target_col = target_col
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row  = self.df.iloc[idx]
+        path = os.path.join(self.img_dir, row["Image_Name"])
+        img  = Image.open(path).convert("RGB")
+
+        if self.transform:
+            img = self.transform(img)
+
+        tabs   = torch.tensor(row[self.tab_cols].values, dtype=torch.float32)
+        target = torch.tensor(row[self.target_col], dtype=torch.float32)
+        return img, tabs, target
+
+train_ds = MultiModalDataset(train_df, img_dir, tab_cols, target_col, transform=train_tfms)
+val_ds   = MultiModalDataset(val_df,   img_dir, tab_cols, target_col, transform=val_tfms)
+
+train_loader = DataLoader(train_ds, batch_size=16, shuffle=True,  num_workers=2, pin_memory=True)
+val_loader   = DataLoader(val_ds,   batch_size=32, shuffle=False, num_workers=2, pin_memory=True)
+
+# Sanity check
+imgs, tabs, tgts = next(iter(train_loader))
+print("Image batch:", imgs.shape)   # [B, 3, 224, 224]
+print("Tabular:", tabs.shape)       # [B, len(tab_cols)]
+print("Targets:", tgts.shape)       # [B]
+
+# =========================
+# 5) Model: CNN (ResNet50) + Transformer (ViT-S) + Tabular
+# =========================
+class CNNTransformerRegressor(nn.Module):
+    def __init__(self, tab_dim, out_dim=1):
+        super().__init__()
+        # CNN backbone (global pooled features)
+        # timm: num_classes=0 => returns pooled feature vector directly
+        self.cnn = timm.create_model("resnet50", pretrained=True, num_classes=0)  # 2048-dim
+        cnn_dim = 2048
+
+        # Transformer backbone (ViT small)
+        self.vit = timm.create_model("vit_small_patch16_224", pretrained=True)
+        self.vit.reset_classifier(0)  # 384-dim features
+        vit_dim = 384
+
+        # (Optional) freeze encoders for stability/low data regimes
+        for p in self.cnn.parameters():
+            p.requires_grad = False
+        for p in self.vit.parameters():
+            p.requires_grad = False
+
+        fused_dim = cnn_dim + vit_dim + tab_dim
+        self.head = nn.Sequential(
+            nn.Linear(fused_dim, 256),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.3),
+            nn.Linear(256, 64),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.2),
+            nn.Linear(64, out_dim),
+        )
+
+    def forward(self, x_img, x_tab):
+        with torch.no_grad():
+            cnn_feats = self.cnn(x_img)     # [B, 2048]
+            vit_feats = self.vit(x_img)     # [B, 384]
+
+        fused = torch.cat([cnn_feats, vit_feats, x_tab], dim=1)
+        out = self.head(fused).squeeze(-1)  # [B] for regression
+        return out
+
+model = CNNTransformerRegressor(tab_dim=len(tab_cols), out_dim=1).to(device)
+
+# =========================
+# 6) Loss, Optim, (optional) Scheduler
+# =========================
+criterion = nn.MSELoss()
+optimizer = torch.optim.AdamW(model.head.parameters(), lr=1e-4, weight_decay=1e-4)
+# Only optimizing the head since backbones are frozen. If you unfreeze later, pass model.parameters().
+
+# =========================
+# 7) Train/Eval Loops
+# =========================
+def train_one_epoch(model, loader, optimizer, criterion, clip_grad=1.0):
+    model.train()
+    running = 0.0
+    for imgs, tabs, tgts in loader:
+        imgs = imgs.to(device, non_blocking=True)
+        tabs = tabs.to(device, non_blocking=True)
+        tgts = tgts.to(device, non_blocking=True)
+
+        optimizer.zero_grad(set_to_none=True)
+        preds = model(imgs, tabs)
+        loss  = criterion(preds, tgts)
+        if torch.isnan(loss) or torch.isinf(loss):
+            print(" NaN/Inf loss detected; skipping this batch.")
+            continue
+
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+        optimizer.step()
+
+        running += loss.item() * imgs.size(0)
+    return running / len(loader.dataset)
+
+@torch.no_grad()
+def evaluate(model, loader, criterion):
+    model.eval()
+    running = 0.0
+    for imgs, tabs, tgts in loader:
+        imgs = imgs.to(device, non_blocking=True)
+        tabs = tabs.to(device, non_blocking=True)
+        tgts = tgts.to(device, non_blocking=True)
+
+        preds = model(imgs, tabs)
+        loss  = criterion(preds, tgts)
+        running += loss.item() * imgs.size(0)
+    return running / len(loader.dataset)
+
+# =========================
+# 8) Training
+# =========================
+EPOCHS = 10
+best_val = float("inf")
+for epoch in range(1, EPOCHS+1):
+    tr_loss = train_one_epoch(model, train_loader, optimizer, criterion, clip_grad=1.0)
+    val_loss = evaluate(model, val_loader, criterion)
+    print(f"Epoch {epoch:02d} | train MSE: {tr_loss:.4f} | val MSE: {val_loss:.4f}")
+
+    if val_loss < best_val:
+        best_val = val_loss
+        torch.save({
+            "model": model.state_dict(),
+            "scaler": scaler,  # for tabular inverse-transform later if needed
+            "y_mean": y_mean,
+            "y_std": y_std,
+            "tab_cols": tab_cols,
+            "target_col": target_col,
+        }, "best_cnn_vit_tabular.pt")
+        print(" Saved new best model.")
+
+print("Training done. Best val MSE:", best_val)
+
+# =========================
+# 9) Inference helper (example)
+# =========================
+@torch.no_grad()
+def predict_batch(model, imgs, tabs):
+    model.eval()
+    imgs = imgs.to(device)
+    tabs = tabs.to(device)
+    preds = model(imgs, tabs)
+    # De-normalize target back to original scale
+    preds = preds * y_std + y_mean
+    return preds.cpu().numpy()
+
+#===== CNN&LSTM MODEL
+
+class CovidPredictor(nn.Module):
+    def __init__(self, n_features, n_hidden, seq_len, n_layers):
+        super(CovidPredictor, self).__init__()
+        self.n_hidden = n_hidden
+        self.seq_len = seq_len
+        self.n_layers = n_layers
+        self.c1 = nn.Conv1d(in_channels=1, out_channels=1, kernel_size = 2, stride = 1) # Add a 1D CNN layer
+        self.lstm = nn.LSTM(
+            input_size=n_features,
+            hidden_size=n_hidden,
+            num_layers=n_layers
+        )
+        self.linear = nn.Linear(in_features=n_hidden, out_features=1)
+    def reset_hidden_state(self):
+        self.hidden = (
+            torch.zeros(self.n_layers, self.seq_len-1, self.n_hidden),
+            torch.zeros(self.n_layers, self.seq_len-1, self.n_hidden)
+        )
+    def forward(self, sequences):
+        sequences = self.c1(sequences.view(len(sequences), 1, -1))
+        lstm_out, self.hidden = self.lstm(
+            sequences.view(len(sequences), self.seq_len-1, -1),
+            self.hidden
+        )
+        last_time_step = lstm_out.view(self.seq_len-1, len(sequences), self.n_hidden)[-1]
+        y_pred = self.linear(last_time_step)
+        return y_pred
+--training
+def train_model(model, train_data, train_labels, val_data=None, val_labels=None, num_epochs=100, verbose = 10, patience = 10):
+    loss_fn = torch.nn.L1Loss() #
+    optimiser = torch.optim.Adam(model.parameters(), lr=0.001)
+    train_hist = []
+    val_hist = []
+    for t in range(num_epochs):
+
+        epoch_loss = 0
+
+        for idx, seq in enumerate(train_data): # hidden state needs to be reset after every sample
+
+            model.reset_hidden_state()
+
+            # train loss
+            seq = torch.unsqueeze(seq, 0)
+            y_pred = model(seq)
+            loss = loss_fn(y_pred[0].float(), train_labels[idx]) # calculated loss after 1 step
+
+            # update weights
+            optimiser.zero_grad()
+            loss.backward()
+            optimiser.step()
+
+            epoch_loss += loss.item()
+
+        train_hist.append(epoch_loss / len(train_data))
+
+        if val_data is not None:
+
+            with torch.no_grad():
+
+                val_loss = 0
+                for val_idx, val_seq in enumerate(val_data):
+
+                    model.reset_hidden_state() # hidden state reset every sequence
+                    val_seq = torch.unsqueeze(val_seq, 0)
+                    y_val_pred = model(val_seq)
+                    val_step_loss = loss_fn(y_val_pred[0].float(), val_labels[val_idx])
+
+                    val_loss += val_step_loss
+                
+            val_hist.append(val_loss / len(val_data)) # append in val hist
+
+            ## print loss for every `verbose` times
+            if t % verbose == 0:
+                print(f'Epoch {t} train loss: {epoch_loss / len(train_data)} val loss: {val_loss / len(val_data)}')
+
+            ## check early stopping for every `patience` times
+            if (t % patience == 0) & (t != 0):
+                
+                ## if loss increased, perform early stopping
+                if val_hist[t - patience] < val_hist[t] :
+
+                    print('\n Early Stopping')
+
+                    break
+
+        elif t % verbose == 0:
+            print(f'Epoch {t} train loss: {epoch_loss / len(train_data)}')
+
+        return model, train_hist, val_hist
+
+# CNN & HYBRID MODELS
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout
+from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow.keras.layers import TimeDistributed, LSTM, Input
+from tensorflow.keras.models import Model
+from PIL import Image
+import os
+import pandas as pd
+import numpy as np
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+# Specify the folder containing .tif images
+# Search for all subfolders and files that are .tif images
+folder_path = 'photos'
+tif_images = {} # Dictionary to store images keys are as filenames
+filenames = []
+for root, dirs, files in os.walk(folder_path):
+    for filename in files:
+        if filename.endswith('.tif'):
+            image_path = os.path.join(root, filename)
+            image = Image.open(image_path)
+            filenames.append(filename)
+            tif_images[filename] = image
+
+print(f"Loaded {len(tif_images)} .tif images from all subfolders.")
+
+data = pd.read_csv('data.csv',delimiter=';')
+data_photos = data[data['Image_Name'].isin(filenames)]
+data_photos_direct = data_photos[data_photos['Culture_Technique '] == 'direct']
+data_photos_direct.info()
+data_photos_direct['Migration Capacity '] = (data_photos_direct['Migration Capacity ']
+    .str.replace(',', '.')  # Replace comma with period
+    .astype(float))
+migration_capacity_dict = dict(zip(data_photos_direct['Image_Name'], data_photos_direct['Migration Capacity ']))
+
+data_d3_e1 = list(data_photos_direct['Image_Name'][(data_photos_direct['ExperimentSeries'] == 1) & (data_photos_direct['Day'] == 3)])
+data_d3_e2 = list(data_photos_direct['Image_Name'][(data_photos_direct['ExperimentSeries'] == 2) & (data_photos_direct['Day'] == 3)])
+data_d5_e1 = list(data_photos_direct['Image_Name'][(data_photos_direct['ExperimentSeries'] == 1) & (data_photos_direct['Day'] == 5)])
+data_d5_e2 = list(data_photos_direct['Image_Name'][(data_photos_direct['ExperimentSeries'] == 2) & (data_photos_direct['Day'] == 5)])
+data_d7_e1 = list(data_photos_direct['Image_Name'][(data_photos_direct['ExperimentSeries'] == 1) & (data_photos_direct['Day'] == 7)])
+data_d7_e2 = list(data_photos_direct['Image_Name'][(data_photos_direct['ExperimentSeries'] == 2) & (data_photos_direct['Day'] == 7)])
+
+print("Length of data_d3_e1:", len(data_d3_e1))
+print("Length of data_d3_e2:", len(data_d3_e2))
+print("Length of data_d5_e1:", len(data_d5_e1))
+print("Length of data_d5_e2:", len(data_d5_e2))
+print("Length of data_d7_e1:", len(data_d7_e1))
+print("Length of data_d7_e2:", len(data_d7_e2))
+
+sequences_e1 = []
+for i1 in data_d3_e1:
+    for i2 in data_d5_e1:
+        for i3 in data_d7_e1:
+            sequences_e1.append([i1, i2, i3])
+
+sequences_e2 = []
+for i1 in data_d3_e2:
+    for i2 in data_d5_e2:
+        for i3 in data_d7_e2:
+            sequences_e2.append([i1, i2, i3])
+
+sequences = sequences_e1 + sequences_e2
+
+labels = [seq[-1] for seq in sequences]
+sequences = [seq[:-1] for seq in sequences]
+
+data_train, data_test, label_train, label_test = train_test_split(sequences, labels, test_size=0.15)
+
+data_train = np.array(data_train)
+data_test = np.array(data_test)
+label_train = np.array(label_train)
+label_test = np.array(label_test)
+data_train.shape , data_test.shape
+
+def reshape_images(image_dict, target_size=(224, 224)):
+
+reshaped_images = {}
+    for filename, image in image_dict.items():
+        reshaped_image = image.resize(target_size)
+        reshaped_images[filename] = np.array(reshaped_image)
+    return reshaped_images
+photos_array = reshape_images(tif_images, target_size=(224,224))
+
+data_train
+X_train = [[photos_array[f] for f in seq] for seq in data_train]
+X_train = np.array(X_train)
+X_test = [[photos_array[f] for f in seq] for seq in data_test]
+X_test = np.array(X_test)
+
+y_train = np.array([migration_capacity_dict[f] for f in label_train])
+y_test = np.array([migration_capacity_dict[f] for f in label_test])
+
+X_train[0].shape
+scaler = MinMaxScaler()
+y_train_scaled = scaler.fit_transform(y_train.reshape(-1, 1))
+y_test_scaled = scaler.transform(y_test.reshape(-1, 1))
+
+cnn_model = Sequential([
+Conv2D(32, (3, 3), activation='relu', input_shape=(224,224, 3)),
+MaxPooling2D((2, 2)),
+Flatten(),
+Dense(16, activation='relu')
+])
+input_layer = Input(shape=(2, 224,224, 3))
+encoded_sequence = TimeDistributed(cnn_model)(input_layer)
+# Add RNN layers
+lstm_out = LSTM(32, return_sequences=False)(encoded_sequence)
+
+# Add Dense layers for final prediction
+x = Dense(16, activation='relu')(lstm_out)
+output = Dense(1)(x)  # Single real value output
+
+model = Model(inputs=input_layer, outputs=output)
+model.compile(optimizer='adam', loss='mean_squared_error', metrics=['mae'])
+
+history = model.fit(
+    X_train, y_train,
+    epochs=30,
+    batch_size=32,
+)
+predictions = model.predict(X_test)
+real_predictions = scaler.inverse_transform(predictions)
+
+mape = np.mean(np.abs((real_predictions - y_test) / y_test))
+mape * 100
+predictions_train = model.predict(X_train)
+real_predictions_train = scaler.inverse_transform(predictions_train)
+mape_train = np.mean(np.abs((real_predictions_train - y_train) / y_train))
+mape_train * 100
+
+import matplotlib.pyplot as plt
+# Plot real values vs predictions
+plt.figure(figsize=(10, 6))
+plt.plot(y_test, label='Real Values', marker='o')
+plt.plot(real_predictions, label='Predictions', marker='x')
+plt.title('Test Predictions vs Real Values')
+plt.xlabel('Sample Index')
+plt.ylabel('migration capacity')
+plt.legend()
+plt.grid(True)
+plt.show()
+predictions
+X_test[0]
+
+# GRU Model 
+#import tensorflow as tf
+print("started")
+import numpy as np
+import pandas as pd
+print("numpy and pandas imported")
+
+from tensorflow import keras
+print("tensor imported")
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+data = pd.read_csv('data.csv', delimiter=';')
+data.info()
+data = data.dropna(subset=['Day'])
+data.info()
+data_extracted = data[['ExperimentSeries', 'Area_Pixels_Brut', 'Day','Culture_Technique ']]
+
+data_direct = data_extracted[data_extracted['Culture_Technique '] == 'direct']
+
+data_direct.info()
+scaler = MinMaxScaler()
+data_direct['Area_Pixels_Brut'] = scaler.fit_transform(data_direct[['Area_Pixels_Brut']])
+
+data_d3_e1 = list(data_direct['Area_Pixels_Brut'][(data_direct['ExperimentSeries'] == 1) & (data_direct['Day'] == 3)])
+data_d3_e2 = list(data_direct['Area_Pixels_Brut'][(data_direct['ExperimentSeries'] == 2) & (data_direct['Day'] == 3)])
+data_d5_e1 = list(data_direct['Area_Pixels_Brut'][(data_direct['ExperimentSeries'] == 1) & (data_direct['Day'] == 5)])
+data_d5_e2 = list(data_direct['Area_Pixels_Brut'][(data_direct['ExperimentSeries'] == 2) & (data_direct['Day'] == 5)])
+data_d7_e1 = list(data_direct['Area_Pixels_Brut'][(data_direct['ExperimentSeries'] == 1) & (data_direct['Day'] == 7)])
+data_d7_e2 = list(data_direct['Area_Pixels_Brut'][(data_direct['ExperimentSeries'] == 2) & (data_direct['Day'] == 7)])
+
+sequences_e1 = []
+for i1 in data_d3_e1:
+    for i2 in data_d5_e1:
+        for i3 in data_d7_e1:
+            sequences_e1.append([i1, i2, i3])
+
+sequences_e2 = []
+for i1 in data_d3_e2:
+    for i2 in data_d5_e2:
+        for i3 in data_d7_e2:
+            sequences_e2.append([i1, i2, i3])
+
+sequences = sequences_e1 + sequences_e2
+
+labels = [seq[-1] for seq in sequences]
+sequences = [seq[:-1] for seq in sequences]
+
+data_train, data_test, label_train, label_test = train_test_split(sequences, labels, test_size=0.15)
+
+data_train = np.array(data_train)
+data_test = np.array(data_test)
+label_train = np.array(label_train)
+label_test = np.array(label_test)
+data_train.shape , data_test.shape
+
+# Define the model
+model = keras.Sequential()
+model.add(keras.layers.GRU(128, activation='tanh', return_sequences=True, input_shape=(2, 1))),
+#model.add(keras.layers.Dense(64)),
+model.add(keras.layers.GRU(128, activation='tanh')),
+model.add(keras.layers.Dense(32))
+model.add(keras.layers.Dense(1))
+
+# Compile the model
+model.compile(optimizer='adam', loss='mse')
+# Print the model summary
+model.summary()
+sample_input = data_train[0:1]  # Take first sample to get the shape
+model(sample_input)  # This builds the model
+
+history = model.fit(data_train, label_train, batch_size=32, epochs=30, verbose=1)
+predictions = model.predict(data_test)
+real_predictions = scaler.inverse_transform(predictions)
+print("predictions: ",real_predictions)
+real_label_test = scaler.inverse_transform(label_test.reshape(-1, 1))
+print("real_label_test: ",real_label_test)
+
+maep = np.mean(np.abs((real_label_test - real_predictions) / real_label_test)) * 100
+print("Mean Absolute Percentage Error: ",maep)
+
